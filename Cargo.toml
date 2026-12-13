@@ -1,0 +1,49 @@
+[package]
+name = "toriibatch-rust"
+version = "1.0.0"
+edition = "2024"
+description = "ToriiBatch — Torii Translate API toplu manga/webtoon ceviri uygulamasi (Rust)"
+
+[dependencies]
+# GUI
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+rfd = "0.15"
+
+# Async & HTTP
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "gzip"] }
+
+# Serialization & Storage
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+keyring = { version = "3", features = ["windows-native"] }
+directories = "6"
+
+# Image & Encoding
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+base64 = "0.22"
+
+# Utilities
+natord = "1.0"
+regex = "1"
+chrono = "0.4"
+rand = "0.9"
+open = "5"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
