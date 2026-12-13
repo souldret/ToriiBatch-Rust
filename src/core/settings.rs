@@ -1,6 +1,7 @@
 // language: Rust, file: src/core/settings.rs, target: Windows, Cargo
 use crate::core::history::app_data_dir;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use tracing::{debug, error, info, warn};
@@ -138,6 +139,32 @@ pub fn default_colorize_model_options() -> Vec<String> {
         .collect()
 }
 
+pub fn default_model_credit_cost(model: &str) -> f64 {
+    match model.trim().to_ascii_lowercase().as_str() {
+        "gemini-3.1-flash-lite"
+        | "deepseek-v4.1-flash"
+        | "gpt-6-luna"
+        | "claude-haiku-5.5"
+        | "kimi-k2.5"
+        | "grok-4.20" => 1.0,
+        "gemini-3-flash" | "gemini-3.8-flash" => 1.5,
+        "gpt-6.1-terra" | "claude-sonnet-5.5" => 2.0,
+        "gpt-6.1-sol" | "gemini-4-carbon" => 3.0,
+        "claude-opus-5.5" => 5.0,
+        _ => 1.0,
+    }
+}
+
+pub fn default_model_credit_costs() -> HashMap<String, f64> {
+    default_translator_options()
+        .into_iter()
+        .map(|m| {
+            let cost = default_model_credit_cost(&m);
+            (m, cost)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -173,6 +200,7 @@ pub struct AppSettings {
     pub font_options: Vec<String>,
     pub colorize_model: String,
     pub colorize_model_options: Vec<String>,
+    pub model_credit_costs: HashMap<String, f64>,
 }
 
 impl Default for AppSettings {
@@ -210,11 +238,23 @@ impl Default for AppSettings {
             font_options: default_font_options(),
             colorize_model: DEFAULT_COLORIZE_MODEL.to_string(),
             colorize_model_options: default_colorize_model_options(),
+            model_credit_costs: default_model_credit_costs(),
         }
     }
 }
 
 impl AppSettings {
+    /// Returns estimated credit cost per translated page (BYOK is flat 1.0 credit/page).
+    pub fn estimated_cost_per_page(&self) -> f64 {
+        let prov = self.byok_provider.trim().to_ascii_lowercase();
+        if !prov.is_empty() && prov != "none" {
+            return 1.0;
+        }
+        self.model_credit_costs
+            .get(&self.translator)
+            .copied()
+            .unwrap_or_else(|| default_model_credit_cost(&self.translator))
+    }
     pub fn config_path() -> PathBuf {
         app_data_dir().join("config.json")
     }

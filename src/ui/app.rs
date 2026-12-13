@@ -8,6 +8,8 @@ use crate::core::file_scanner::{
 use crate::core::history::HistoryManager;
 use crate::core::image_io::write_base64_image;
 use crate::core::settings::AppSettings;
+use crate::core::tray::{TrayCommand, TrayHandle};
+use crate::core::updater::{CURRENT_VERSION, UpdateInfo, check_latest_release};
 use crate::ui::settings_modal::{SettingsAction, SettingsModalState};
 use crate::ui::theme::{Palette, apply_theme, install_fonts, palette_for};
 use crate::ui::tools_modals::{
@@ -34,11 +36,13 @@ struct ToastMessage {
     kind: LogLevel,
     created: Instant,
     action_open_dir: Option<PathBuf>,
+    action_open_url: Option<String>,
 }
 
 enum BgResult {
     Credits(Result<f64, String>, bool),
     CatalogSynced(CatalogResult, Box<AppSettings>),
+    UpdateChecked(Result<UpdateInfo, String>, bool),
     UsageFetched(Result<String, String>),
     KeysFetched(Result<String, String>),
     ShareFinished(Result<String, String>),
@@ -66,6 +70,8 @@ pub struct ToriiBatchApp {
     engine_rx: Option<Receiver<EngineEvent>>,
     bg_tx: Sender<BgResult>,
     bg_rx: Receiver<BgResult>,
+    tray: TrayHandle,
+    tray_rx: Receiver<TrayCommand>,
 
     // Live counters
     total_pages: usize,
@@ -101,6 +107,7 @@ impl ToriiBatchApp {
         let settings = AppSettings::load();
         let history = HistoryManager::open_default();
         let (bg_tx, bg_rx) = mpsc::channel();
+        let (tray, tray_rx) = TrayHandle::start();
         let settings_modal = SettingsModalState::new(&settings);
 
         let mut app = Self {
@@ -116,6 +123,8 @@ impl ToriiBatchApp {
             engine_rx: None,
             bg_tx,
             bg_rx,
+            tray,
+            tray_rx,
             total_pages: 0,
             done_pages: 0,
             successful_pages: 0,
@@ -159,6 +168,9 @@ impl ToriiBatchApp {
         if settings.auto_sync_catalog {
             app.trigger_catalog_sync();
         }
+        if settings.check_updates {
+            app.trigger_update_check(false);
+        }
 
         app
     }
@@ -180,7 +192,38 @@ impl ToriiBatchApp {
             kind,
             created: Instant::now(),
             action_open_dir: open_dir,
+            action_open_url: None,
         });
+    }
+
+    fn show_update_toast(&mut self, version: &str, url: String) {
+        self.toast = Some(ToastMessage {
+            text: format!("Yeni sürüm mevcut: {version} (mevcut: v{CURRENT_VERSION})"),
+            kind: LogLevel::Info,
+            created: Instant::now(),
+            action_open_dir: None,
+            action_open_url: Some(url),
+        });
+    }
+
+    fn trigger_update_check(&self, manual: bool) {
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            let res = check_latest_release().await;
+            let _ = tx.send(BgResult::UpdateChecked(res, manual));
+        });
+    }
+
+    fn selected_page_count(&self) -> usize {
+        self.chapters
+            .iter()
+            .filter(|c| c.selected)
+            .map(|c| c.page_count)
+            .sum()
+    }
+
+    fn estimated_batch_credits(&self, page_count: usize) -> f64 {
+        page_count as f64 * self.settings.estimated_cost_per_page()
     }
 
     fn default_output_for(folder: &std::path::Path) -> PathBuf {
@@ -304,6 +347,26 @@ impl ToriiBatchApp {
         }
 
         self.total_pages = to_run.iter().map(|c| c.page_count).sum();
+        let est_cost = self.estimated_batch_credits(self.total_pages);
+        if let Some(bal) = self.credits
+            && bal + 0.01 < est_cost
+        {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "Uyarı: Tahmini kredi (~{:.1}) mevcut bakiyeden ({:.2}) yüksek.",
+                    est_cost, bal
+                ),
+            );
+            self.show_toast(
+                format!(
+                    "Uyarı: Tahmini maliyet ~{:.1} kredi, mevcut bakiye {:.2} kredi.",
+                    est_cost, bal
+                ),
+                LogLevel::Warn,
+                None,
+            );
+        }
         self.total_chapters = to_run.len();
         self.done_pages = 0;
         self.successful_pages = 0;
@@ -471,12 +534,10 @@ impl ToriiBatchApp {
                         } else {
                             LogLevel::Warn
                         };
-                        self.show_toast(
-                            format!("Çeviri tamamlandı: {successful} başarılı, {failed} hatalı."),
-                            kind,
-                            self.output_folder.clone(),
-                        );
-                        play_notification_sound();
+                        let summary =
+                            format!("Çeviri tamamlandı: {successful} başarılı, {failed} hatalı.");
+                        self.show_toast(summary.clone(), kind, self.output_folder.clone());
+                        self.tray.notify("ToriiBatch — İş Tamamlandı", &summary, true);
 
                         if let Some((next_src, next_out)) = self.job_queue.pop_front() {
                             self.push_log(
@@ -522,9 +583,11 @@ impl ToriiBatchApp {
                         self.settings.translator_options = updated.translator_options.clone();
                         self.settings.font_options = updated.font_options.clone();
                         self.settings.catalog_last_sync = updated.catalog_last_sync.clone();
+                        self.settings.model_credit_costs = updated.model_credit_costs.clone();
                         self.settings_modal.draft.translator_options = updated.translator_options;
                         self.settings_modal.draft.font_options = updated.font_options;
                         self.settings_modal.draft.catalog_last_sync = updated.catalog_last_sync;
+                        self.settings_modal.draft.model_credit_costs = updated.model_credit_costs;
                         let msg = format!(
                             "Katalog güncellendi: {} model, {} font ({} yeni model, {} yeni font).",
                             cat.models.len(),
@@ -540,6 +603,27 @@ impl ToriiBatchApp {
                         self.settings_modal.sync_status = Some(format!("Hata: {}", cat.error));
                     }
                 }
+                BgResult::UpdateChecked(res, manual) => match res {
+                    Ok(info) => {
+                        if info.is_newer {
+                            let msg = format!(
+                                "Yeni sürüm mevcut: {} (mevcut: v{})",
+                                info.latest_version, CURRENT_VERSION
+                            );
+                            self.settings_modal.update_status = Some(msg.clone());
+                            self.push_log(LogLevel::Info, msg);
+                            self.show_update_toast(&info.latest_version, info.html_url);
+                        } else if manual {
+                            self.settings_modal.update_status =
+                                Some(format!("Güncel sürüm kullanılıyor (v{CURRENT_VERSION})."));
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.settings_modal.update_status = Some(format!("Hata: {e}"));
+                        }
+                    }
+                },
                 BgResult::UsageFetched(res) => {
                     self.account_modal.busy = false;
                     self.account_modal.usage_output = match res {
@@ -727,6 +811,15 @@ impl ToriiBatchApp {
                             }
                         }
                         ui.separator();
+                        if ui.button("Sistem Tepsisine Küçült").clicked() {
+                            ui.close_menu();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            self.tray.notify(
+                                "ToriiBatch",
+                                "Uygulama sistem tepsisinde çalışmaya devam ediyor.",
+                                false,
+                            );
+                        }
                         if ui.button("Çıkış").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -830,6 +923,11 @@ impl ToriiBatchApp {
                                     {
                                         let _ = open::that(&dir);
                                     }
+                                    if let Some(url) = toast.action_open_url
+                                        && ui.small_button("İndir").clicked()
+                                    {
+                                        let _ = open::that(&url);
+                                    }
                                 });
                             });
                         });
@@ -846,6 +944,19 @@ impl ToriiBatchApp {
                             RichText::new(format!("  •  Kuyruk: {} iş", self.job_queue.len()))
                                 .color(p.accent),
                         );
+                    }
+                    let sel_pages = self.selected_page_count();
+                    if sel_pages > 0 && !running {
+                        let per_page = self.settings.estimated_cost_per_page();
+                        let est = self.estimated_batch_credits(sel_pages);
+                        let insufficient = self.credits.is_some_and(|bal| bal + 0.01 < est);
+                        let col = if insufficient { p.warning } else { p.text_secondary };
+                        let tag = if insufficient {
+                            format!("  •  Tahmini: ~{est:.1} kredi (Yetersiz bakiye!)")
+                        } else {
+                            format!("  •  Tahmini: ~{est:.1} kredi ({per_page:.1}/syf)")
+                        };
+                        ui.label(RichText::new(tag).color(col));
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1453,6 +1564,9 @@ impl ToriiBatchApp {
                 SettingsAction::SyncCatalogNow => {
                     self.trigger_catalog_sync();
                 }
+                SettingsAction::CheckUpdatesNow => {
+                    self.trigger_update_check(true);
+                }
             }
         }
 
@@ -1654,6 +1768,22 @@ impl eframe::App for ToriiBatchApp {
         }
 
         self.poll_events();
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Quit => {
+                    if self.control.is_running() {
+                        self.control.request_cancel();
+                    }
+                    self.tray.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         self.handle_dropped_files(ctx);
 
         let p = palette_for(&self.settings.theme);
@@ -1663,19 +1793,23 @@ impl eframe::App for ToriiBatchApp {
         self.draw_right_panel(ctx, p);
         self.handle_modals(ctx, p);
 
-        if self.control.is_running()
+        // Poll tray events even when idle
+        ctx.request_repaint_after(Duration::from_millis(if self.control.is_running()
             || self.account_modal.busy
             || self.single_tools_modal.busy
             || self.toast.is_some()
         {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+            100
+        } else {
+            350
+        }));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.control.is_running() {
             self.control.request_cancel();
         }
+        self.tray.shutdown();
     }
 }
 
@@ -1706,16 +1840,3 @@ fn now_unix() -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
-
-#[cfg(windows)]
-fn play_notification_sound() {
-    unsafe extern "system" {
-        fn MessageBeep(uType: u32) -> i32;
-    }
-    unsafe {
-        let _ = MessageBeep(0x0000_0000);
-    }
-}
-
-#[cfg(not(windows))]
-fn play_notification_sound() {}

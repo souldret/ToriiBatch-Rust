@@ -20,6 +20,7 @@ pub enum SettingsAction {
     ResetDefaults,
     CheckCredits(Box<AppSettings>),
     SyncCatalogNow,
+    CheckUpdatesNow,
 }
 
 pub struct SettingsModalState {
@@ -35,6 +36,7 @@ pub struct SettingsModalState {
     pub new_font_input: String,
     pub credits_status: Option<String>,
     pub sync_status: Option<String>,
+    pub update_status: Option<String>,
 }
 
 impl SettingsModalState {
@@ -55,6 +57,7 @@ impl SettingsModalState {
             new_font_input: String::new(),
             credits_status: None,
             sync_status: None,
+            update_status: None,
         }
     }
 
@@ -67,6 +70,7 @@ impl SettingsModalState {
             .unwrap_or_default();
         self.credits_status = None;
         self.sync_status = None;
+        self.update_status = None;
         self.open = true;
     }
 
@@ -615,12 +619,20 @@ impl SettingsModalState {
                 &mut self.draft.auto_sync_catalog,
                 "Açılışta toriitranslate.com/api üzerinden model ve font kataloğunu otomatik güncelle",
             );
+            ui.checkbox(
+                &mut self.draft.check_updates,
+                "Açılışta GitHub Releases üzerinden yeni sürüm kontrolü yap",
+            );
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Modelleri Şimdi Güncelle").clicked() {
                     self.sync_status = Some("Senkronize ediliyor...".into());
                     action = Some(SettingsAction::SyncCatalogNow);
+                }
+                if ui.button("Güncellemeleri Kontrol Et").clicked() {
+                    self.update_status = Some("Kontrol ediliyor...".into());
+                    action = Some(SettingsAction::CheckUpdatesNow);
                 }
                 if !self.draft.catalog_last_sync.is_empty() {
                     ui.label(
@@ -632,6 +644,9 @@ impl SettingsModalState {
             });
             if let Some(ref st) = self.sync_status {
                 ui.label(RichText::new(st).small().color(p.accent));
+            }
+            if let Some(ref ust) = self.update_status {
+                ui.label(RichText::new(ust).small().color(p.info));
             }
         });
 

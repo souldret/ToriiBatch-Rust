@@ -68,12 +68,17 @@ fn main() {
     }
 
     // Default: Launch native desktop GUI
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ToriiBatch — Rust Edition")
+        .with_inner_size([1160.0, 740.0])
+        .with_min_inner_size([880.0, 580.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = ui::icon::load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ToriiBatch — Rust Edition")
-            .with_inner_size([1160.0, 740.0])
-            .with_min_inner_size([880.0, 580.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
 

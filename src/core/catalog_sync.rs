@@ -123,6 +123,32 @@ fn extract_options(html: &str, select_id: &str) -> Vec<String> {
     values
 }
 
+pub fn parse_model_costs(html: &str) -> std::collections::HashMap<String, f64> {
+    let mut costs = std::collections::HashMap::new();
+    let pattern = r#"(?is)<select\b[^>]*\bid=["']translator_select["'][^>]*>(.*?)</select>"#;
+    let Ok(select_re) = Regex::new(pattern) else {
+        return costs;
+    };
+    let Some(caps) = select_re.captures(html) else {
+        return costs;
+    };
+    let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let opt_re =
+        Regex::new(r#"(?is)<option\b[^>]*\bvalue=["']([^"']+)["'][^>]*>(.*?)</option>"#).unwrap();
+    let num_re = Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*(?:credits?|cr\b)").unwrap();
+    for c in opt_re.captures_iter(inner) {
+        let code = migrate_translator_code(&c[1]);
+        let label = &c[2];
+        if let Some(nc) = num_re.captures(label)
+            && let Ok(val) = nc[1].parse::<f64>()
+            && val > 0.0
+        {
+            costs.insert(code, val);
+        }
+    }
+    costs
+}
+
 pub fn parse_catalog(html: &str) -> (Vec<String>, Vec<String>) {
     let model_codes = extract_options(html, "translator_select");
     let font_codes = extract_options(html, "font_select");
@@ -179,10 +205,10 @@ fn merge_catalog(
     (merged, added, removed)
 }
 
-pub async fn fetch_catalog(url: &str) -> Result<(Vec<String>, Vec<String>), String> {
+pub async fn fetch_catalog_html(url: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
-        .user_agent("ToriiBatch-Rust/1.0 (catalog sync)")
+        .user_agent("ToriiBatch-Rust/1.1 (catalog sync)")
         .build()
         .map_err(|e| format!("HTTP istemci olusturulamadi: {e}"))?;
 
@@ -194,23 +220,26 @@ pub async fn fetch_catalog(url: &str) -> Result<(Vec<String>, Vec<String>), Stri
     if !resp.status().is_success() {
         return Err(format!("Katalog HTTP {}", resp.status().as_u16()));
     }
-    let html = resp
-        .text()
+    resp.text()
         .await
-        .map_err(|e| format!("Katalog okunamadi: {e}"))?;
-    Ok(parse_catalog(&html))
+        .map_err(|e| format!("Katalog okunamadi: {e}"))
 }
 
 pub async fn sync_catalog(settings: &mut AppSettings, url: &str) -> CatalogResult {
     let mut res = CatalogResult::default();
-    let (remote_models, remote_fonts) = match fetch_catalog(url).await {
-        Ok(pair) => pair,
+    let html = match fetch_catalog_html(url).await {
+        Ok(h) => h,
         Err(e) => {
             warn!("Torii katalogu alinamadi, mevcut liste korunuyor: {}", e);
             res.error = e;
             return res;
         }
     };
+    let (remote_models, remote_fonts) = parse_catalog(&html);
+    let parsed_costs = parse_model_costs(&html);
+    for (k, v) in parsed_costs {
+        settings.model_credit_costs.insert(k, v);
+    }
 
     if remote_models.len() < 3 {
         res.error = "API katalogu beklenenden kisa".to_string();

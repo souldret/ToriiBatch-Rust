@@ -6,3 +6,5 @@ pub mod file_scanner;
 pub mod history;
 pub mod image_io;
 pub mod settings;
+pub mod tray;
+pub mod updater;
