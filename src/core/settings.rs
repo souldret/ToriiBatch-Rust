@@ -386,8 +386,10 @@ impl AppSettings {
             self.colorize_model = DEFAULT_COLORIZE_MODEL.to_string();
         }
 
-        if self.max_concurrent_requests == 0 {
-            self.max_concurrent_requests = 1;
+        self.max_concurrent_requests = self.max_concurrent_requests.clamp(1, 4);
+
+        for (model, cost) in default_model_credit_costs() {
+            self.model_credit_costs.entry(model).or_insert(cost);
         }
     }
 }

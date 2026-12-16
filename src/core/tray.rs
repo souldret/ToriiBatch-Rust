@@ -29,6 +29,8 @@ mod win_impl {
 
     const WM_USER: u32 = 0x0400;
     const WM_TRAYICON: u32 = WM_USER + 1;
+    const WM_TRAY_QUIT: u32 = WM_USER + 2;
+    const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_COMMAND: u32 = 0x0111;
     const WM_LBUTTONUP: u32 = 0x0202;
@@ -238,6 +240,8 @@ mod win_impl {
                                 hwnd,
                                 null(),
                             );
+                            // MSDN: required so the popup menu dismisses cleanly on outside click
+                            PostMessageW(hwnd, WM_NULL, 0, 0);
                             DestroyMenu(menu);
                             if cmd as usize == ID_SHOW {
                                 if let Some(tx) = TRAY_TX.get() {
@@ -263,6 +267,12 @@ mod win_impl {
                     && let Some(tx) = TRAY_TX.get()
                 {
                     let _ = tx.send(TrayCommand::Quit);
+                }
+                0
+            }
+            WM_TRAY_QUIT => {
+                unsafe {
+                    DestroyWindow(hwnd);
                 }
                 0
             }
@@ -363,8 +373,8 @@ mod win_impl {
             unsafe {
                 let mut nid = zeroed_nid(hwnd);
                 Shell_NotifyIconW(NIM_DELETE, &mut nid);
-                PostMessageW(hwnd, WM_DESTROY, 0, 0);
-                DestroyWindow(hwnd);
+                // DestroyWindow MUST run on the window's owning thread
+                PostMessageW(hwnd, WM_TRAY_QUIT, 0, 0);
             }
         }
     }

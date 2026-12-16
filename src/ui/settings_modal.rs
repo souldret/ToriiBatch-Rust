@@ -3,6 +3,8 @@ use crate::core::api_client::{
     BYOK_PROVIDERS, MAX_CUSTOM_PROMPT_CHARS, REASONING_EFFORTS, TEXT_ALIGNS, normalize_lang_list_str,
 };
 use crate::core::settings::AppSettings;
+use crate::core::updater::UpdateInfo;
+use crate::ui::icon::load_app_icon;
 use crate::ui::theme::Palette;
 use egui::{Align, Color32, ComboBox, Layout, RichText, ScrollArea, TextEdit, Ui};
 
@@ -21,6 +23,7 @@ pub enum SettingsAction {
     CheckCredits(Box<AppSettings>),
     SyncCatalogNow,
     CheckUpdatesNow,
+    InstallUpdateNow,
 }
 
 pub struct SettingsModalState {
@@ -37,6 +40,8 @@ pub struct SettingsModalState {
     pub credits_status: Option<String>,
     pub sync_status: Option<String>,
     pub update_status: Option<String>,
+    pub available_update: Option<UpdateInfo>,
+    pub update_busy: bool,
 }
 
 impl SettingsModalState {
@@ -58,6 +63,8 @@ impl SettingsModalState {
             credits_status: None,
             sync_status: None,
             update_status: None,
+            available_update: None,
+            update_busy: false,
         }
     }
 
@@ -80,12 +87,17 @@ impl SettingsModalState {
         }
         let mut action: Option<SettingsAction> = None;
 
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("Ayarlar — ToriiBatch")
+            .with_inner_size([860.0, 620.0])
+            .with_min_inner_size([660.0, 480.0]);
+        if let Some(icon) = load_app_icon() {
+            vb = vb.with_icon(icon);
+        }
+
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("toriibatch_settings_viewport"),
-            egui::ViewportBuilder::default()
-                .with_title("Ayarlar — ToriiBatch")
-                .with_inner_size([860.0, 620.0])
-                .with_min_inner_size([660.0, 480.0]),
+            vb,
             |vctx, _class| {
                 if vctx.input(|i| i.viewport().close_requested()) {
                     self.open = false;
@@ -630,9 +642,26 @@ impl SettingsModalState {
                     self.sync_status = Some("Senkronize ediliyor...".into());
                     action = Some(SettingsAction::SyncCatalogNow);
                 }
-                if ui.button("Güncellemeleri Kontrol Et").clicked() {
+                if ui
+                    .add_enabled(!self.update_busy, egui::Button::new("Güncellemeleri Kontrol Et"))
+                    .clicked()
+                {
                     self.update_status = Some("Kontrol ediliyor...".into());
                     action = Some(SettingsAction::CheckUpdatesNow);
+                }
+                if let Some(ref upd) = self.available_update
+                    && upd.is_newer
+                    && upd.download_url.is_some()
+                {
+                    let btn = egui::Button::new(
+                        RichText::new(format!("Şimdi Güncelle ({})", upd.latest_version))
+                            .color(p.accent_text)
+                            .strong(),
+                    )
+                    .fill(p.accent);
+                    if ui.add_enabled(!self.update_busy, btn).clicked() {
+                        action = Some(SettingsAction::InstallUpdateNow);
+                    }
                 }
                 if !self.draft.catalog_last_sync.is_empty() {
                     ui.label(

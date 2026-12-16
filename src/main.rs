@@ -50,6 +50,7 @@ fn init_logging() {
 fn main() {
     attach_parent_console_if_cli();
     init_logging();
+    core::updater::cleanup_old_update_artifacts();
 
     let parsed = cli::Cli::parse();
 

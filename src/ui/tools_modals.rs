@@ -1,6 +1,7 @@
 // language: Rust, file: src/ui/tools_modals.rs, target: Windows, Cargo
 use crate::core::api_client::{COLORIZE_MODELS, MAX_COLORIZE_PROMPT_CHARS, USAGE_SCOPES};
 use crate::core::history::{HistoryManager, HistoryTotals, SessionRecord};
+use crate::ui::icon::load_app_icon;
 use crate::ui::theme::Palette;
 use chrono::{DateTime, Local};
 use egui::{Align, ComboBox, Layout, RichText, ScrollArea, TextEdit, Ui};
@@ -30,12 +31,16 @@ impl HistoryModalState {
         if !self.open {
             return;
         }
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("Çeviri Geçmişi — ToriiBatch")
+            .with_inner_size([920.0, 560.0])
+            .with_min_inner_size([640.0, 400.0]);
+        if let Some(icon) = load_app_icon() {
+            vb = vb.with_icon(icon);
+        }
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("toriibatch_history_viewport"),
-            egui::ViewportBuilder::default()
-                .with_title("Çeviri Geçmişi — ToriiBatch")
-                .with_inner_size([920.0, 560.0])
-                .with_min_inner_size([640.0, 400.0]),
+            vb,
             |vctx, _class| {
                 if vctx.input(|i| i.viewport().close_requested()) {
                     self.open = false;
@@ -242,12 +247,16 @@ impl AccountModalState {
         }
         let mut action = None;
 
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("Hesap, Kullanım ve Kredi Paylaşımı — ToriiBatch")
+            .with_inner_size([720.0, 500.0])
+            .with_min_inner_size([540.0, 380.0]);
+        if let Some(icon) = load_app_icon() {
+            vb = vb.with_icon(icon);
+        }
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("toriibatch_account_viewport"),
-            egui::ViewportBuilder::default()
-                .with_title("Hesap, Kullanım ve Kredi Paylaşımı — ToriiBatch")
-                .with_inner_size([720.0, 500.0])
-                .with_min_inner_size([540.0, 380.0]),
+            vb,
             |vctx, _class| {
                 if vctx.input(|i| i.viewport().close_requested()) {
                     self.open = false;
@@ -500,12 +509,16 @@ impl SingleToolsModalState {
         }
         let mut action = None;
 
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("Tek Sayfa Araçları — ToriiBatch")
+            .with_inner_size([760.0, 540.0])
+            .with_min_inner_size([580.0, 400.0]);
+        if let Some(icon) = load_app_icon() {
+            vb = vb.with_icon(icon);
+        }
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("toriibatch_single_tools_viewport"),
-            egui::ViewportBuilder::default()
-                .with_title("Tek Sayfa Araçları — ToriiBatch")
-                .with_inner_size([760.0, 540.0])
-                .with_min_inner_size([580.0, 400.0]),
+            vb,
             |vctx, _class| {
                 if vctx.input(|i| i.viewport().close_requested()) {
                     self.open = false;

@@ -1,6 +1,6 @@
 [package]
 name = "toriibatch-rust"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "ToriiBatch — Torii Translate API toplu manga/webtoon ceviri uygulamasi (Rust)"
 

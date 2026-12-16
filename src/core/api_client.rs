@@ -521,17 +521,17 @@ impl ToriiApiClient {
         err
     }
 
-    async fn read_body(resp: reqwest::Response) -> Option<Value> {
-        let bytes = resp.bytes().await.ok()?;
+    async fn read_body(resp: reqwest::Response) -> Result<Option<Value>, reqwest::Error> {
+        let bytes = resp.bytes().await?;
         if bytes.is_empty() {
-            return None;
+            return Ok(None);
         }
         let text = String::from_utf8_lossy(&bytes);
         match serde_json::from_str::<Value>(&text) {
-            Ok(v) => Some(v),
+            Ok(v) => Ok(Some(v)),
             Err(_) => {
                 let snippet: String = text.trim().chars().take(500).collect();
-                Some(json!({ "detail": snippet }))
+                Ok(Some(json!({ "detail": snippet })))
             }
         }
     }
@@ -561,8 +561,8 @@ impl ToriiApiClient {
                     if status == 429 || status == 503 {
                         rate_attempt += 1;
                         if rate_attempt >= max_rate {
-                            let body = Self::read_body(resp).await;
-                            warn!("Rate limit/503: max deneme asildi.");
+                            let body = Self::read_body(resp).await.ok().flatten();
+                            warn!("Rate limit/503: max deneme aşıldı.");
                             return (status, body, headers);
                         }
                         let base_wait = Self::retry_after_secs(&headers).unwrap_or_else(|| {
@@ -570,18 +570,37 @@ impl ToriiApiClient {
                         });
                         let wait = base_wait + Self::jitter_secs();
                         info!(
-                            "HTTP {} alindi, {}/{} deneme, {:.2} sn bekleniyor.",
+                            "HTTP {} alındı, {}/{} deneme, {:.2} sn bekleniyor.",
                             status, rate_attempt, max_rate, wait
                         );
                         tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                         continue;
                     }
 
-                    let body = Self::read_body(resp).await;
-                    if status != 200 {
-                        warn!("HTTP {}: {:?}", status, body);
+                    match Self::read_body(resp).await {
+                        Ok(body) => {
+                            if status != 200 {
+                                warn!("HTTP {}: {:?}", status, body);
+                            }
+                            return (status, body, headers);
+                        }
+                        Err(e) => {
+                            // Mid-stream network disconnect while reading body → retry
+                            net_attempt += 1;
+                            if net_attempt >= MAX_RETRY_NETWORK {
+                                error!("Yanıt gövdesi okunamadı, max deneme aşıldı: {}", e);
+                                return (-1, None, HeaderMap::new());
+                            }
+                            let wait = BACKOFF_BASE_SECS
+                                * BACKOFF_MULTIPLIER.powi((net_attempt - 1) as i32)
+                                + Self::jitter_secs();
+                            warn!(
+                                "Yanıt okuma hatası ({}), {}/{} deneme, {:.2} sn sonra yeniden denenecek.",
+                                e, net_attempt, MAX_RETRY_NETWORK, wait
+                            );
+                            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                        }
                     }
-                    return (status, body, headers);
                 }
                 Err(e) => {
                     net_attempt += 1;

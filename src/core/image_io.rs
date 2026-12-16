@@ -106,8 +106,10 @@ pub fn write_base64_image(b64_data: &str, output_path: &Path) -> Result<(), Stri
         bytes = convert_image_bytes(&bytes, tgt)?;
     }
 
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Klasor olusturulamadi: {e}"))?;
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
     }
 
     let tmp_name = format!(
@@ -121,12 +123,16 @@ pub fn write_base64_image(b64_data: &str, output_path: &Path) -> Result<(), Stri
 
     if let Err(e) = fs::write(&tmp_path, &bytes) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Gecici dosya yazilamadi: {e}"));
+        return Err(format!("Geçici dosya yazılamadı: {e}"));
     }
 
-    if let Err(e) = fs::rename(&tmp_path, output_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Dosya tasinamadi: {e}"));
+    if let Err(first_err) = fs::rename(&tmp_path, output_path) {
+        // Retry once after brief pause (handles transient OneDrive/AV file locks on Windows)
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        if let Err(e) = fs::rename(&tmp_path, output_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Dosya taşınamadı: {e} ({first_err})"));
+        }
     }
 
     Ok(())

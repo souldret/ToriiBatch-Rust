@@ -5,6 +5,9 @@ use crate::core::engine::{EngineControl, EngineEvent, run_batch};
 use crate::core::file_scanner::{filter_already_translated, scan_root_folder};
 use crate::core::image_io::write_base64_image;
 use crate::core::settings::AppSettings;
+use crate::core::updater::{
+    CURRENT_VERSION, SelfUpdateProgress, check_latest_release, download_and_apply_update,
+};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -86,6 +89,8 @@ pub enum Commands {
     Share { email: String, amount: i64 },
     /// toriitranslate.com/api uzerinden model/font katalogunu guncelle
     Sync,
+    /// GitHub Releases uzerinden uygulamayi tek komutla guncelle
+    Update,
 }
 
 pub async fn run_cli(cmd: Commands) -> Result<(), String> {
@@ -96,7 +101,7 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
             let res = sync_catalog(&mut settings, CATALOG_URL).await;
             if res.success {
                 println!(
-                    "Katalog guncellendi: {} model, {} font ({} yeni model, {} yeni font).",
+                    "Katalog güncellendi: {} model, {} font ({} yeni model, {} yeni font).",
                     res.models.len(),
                     res.fonts.len(),
                     res.added_models.len(),
@@ -104,8 +109,63 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
                 );
                 Ok(())
             } else {
-                Err(format!("Katalog senkronizasyonu basarisiz: {}", res.error))
+                Err(format!("Katalog senkronizasyonu başarısız: {}", res.error))
             }
+        }
+        Commands::Update => {
+            let info = check_latest_release().await?;
+            if !info.is_newer {
+                println!("Zaten güncel sürüm kullanılıyor (v{CURRENT_VERSION}).");
+                return Ok(());
+            }
+            let Some(url) = info.download_url else {
+                return Err(format!(
+                    "Yeni sürüm ({}) bulundu ancak Windows .exe paketi yok: {}",
+                    info.latest_version, info.html_url
+                ));
+            };
+            println!(
+                "Yeni sürüm indiriliyor: {} ({})...",
+                info.latest_version, url
+            );
+            let (tx, rx) = mpsc::channel::<SelfUpdateProgress>();
+            let printer = std::thread::spawn(move || {
+                let mut err_out: Option<String> = None;
+                while let Ok(ev) = rx.recv() {
+                    match ev {
+                        SelfUpdateProgress::Downloading { downloaded, total } => {
+                            if let Some(t) = total
+                                && t > 0
+                            {
+                                let pct = (downloaded as f64 / t as f64) * 100.0;
+                                println!(
+                                    "İndiriliyor: {:.1}/{:.1} MB ({:.0}%)",
+                                    downloaded as f64 / 1_048_576.0,
+                                    t as f64 / 1_048_576.0,
+                                    pct
+                                );
+                            }
+                        }
+                        SelfUpdateProgress::Installing => {
+                            println!("Güncelleme doğrulanıyor ve kuruluyor...");
+                        }
+                        SelfUpdateProgress::DoneRestarting => {
+                            println!("Güncelleme tamamlandı, yeni sürüm başlatıldı.");
+                            break;
+                        }
+                        SelfUpdateProgress::Failed(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                    }
+                }
+                err_out
+            });
+            download_and_apply_update(url, info.asset_size, tx).await;
+            if let Ok(Some(e)) = printer.join() {
+                return Err(e);
+            }
+            Ok(())
         }
         Commands::Credits => {
             let client = ToriiApiClient::from_settings(&settings);
@@ -262,15 +322,19 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
             if no_resume {
                 settings.resume_mode = false;
             }
-            let output_root = output.unwrap_or_else(|| {
-                let name = source
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("output");
-                source.with_file_name(format!("{name}_translated"))
-            });
-
             if source.is_file() {
+                let out_file = output.unwrap_or_else(|| {
+                    let stem = source
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("page");
+                    let ext = if settings.output_image_format.trim().is_empty() {
+                        "png"
+                    } else {
+                        settings.output_image_format.trim()
+                    };
+                    source.with_file_name(format!("{stem}_translated.{ext}"))
+                });
                 let client = ToriiApiClient::from_settings(&settings);
                 let params = TranslateParams {
                     target_lang: settings.target_lang.clone(),
@@ -288,13 +352,23 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
                 };
                 let res = client.translate_image(&source, &params).await;
                 if !res.success {
-                    return Err(res.error.unwrap_or_else(|| "Ceviri basarisiz.".into()));
+                    return Err(res.error.unwrap_or_else(|| "Çeviri başarısız.".into()));
                 }
-                let b64 = res.image_b64.ok_or_else(|| "Yanitta gorsel yok.".to_string())?;
-                write_base64_image(&b64, &output_root)?;
-                println!("Kaydedildi: {}", output_root.display());
+                let b64 = res
+                    .image_b64
+                    .ok_or_else(|| "Yanıtta görsel yok.".to_string())?;
+                write_base64_image(&b64, &out_file)?;
+                println!("Kaydedildi: {}", out_file.display());
                 return Ok(());
             }
+
+            let output_root = output.unwrap_or_else(|| {
+                let name = source
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("output");
+                source.with_file_name(format!("{name}_translated"))
+            });
 
             let mut chapters = scan_root_folder(&source)?;
             if settings.resume_mode {

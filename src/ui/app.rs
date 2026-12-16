@@ -9,7 +9,10 @@ use crate::core::history::HistoryManager;
 use crate::core::image_io::write_base64_image;
 use crate::core::settings::AppSettings;
 use crate::core::tray::{TrayCommand, TrayHandle};
-use crate::core::updater::{CURRENT_VERSION, UpdateInfo, check_latest_release};
+use crate::core::updater::{
+    CURRENT_VERSION, SelfUpdateProgress, UpdateInfo, check_latest_release,
+    download_and_apply_update,
+};
 use crate::ui::settings_modal::{SettingsAction, SettingsModalState};
 use crate::ui::theme::{Palette, apply_theme, install_fonts, palette_for};
 use crate::ui::tools_modals::{
@@ -37,6 +40,8 @@ struct ToastMessage {
     created: Instant,
     action_open_dir: Option<PathBuf>,
     action_open_url: Option<String>,
+    action_install_update: bool,
+    sticky: bool,
 }
 
 enum BgResult {
@@ -72,6 +77,13 @@ pub struct ToriiBatchApp {
     bg_rx: Receiver<BgResult>,
     tray: TrayHandle,
     tray_rx: Receiver<TrayCommand>,
+
+    // Self-updater state
+    available_update: Option<UpdateInfo>,
+    update_rx: Option<Receiver<SelfUpdateProgress>>,
+    update_progress: Option<(u64, Option<u64>)>,
+    update_installing: bool,
+    pending_restart_close: bool,
 
     // Live counters
     total_pages: usize,
@@ -125,6 +137,11 @@ impl ToriiBatchApp {
             bg_rx,
             tray,
             tray_rx,
+            available_update: None,
+            update_rx: None,
+            update_progress: None,
+            update_installing: false,
+            pending_restart_close: false,
             total_pages: 0,
             done_pages: 0,
             successful_pages: 0,
@@ -193,16 +210,60 @@ impl ToriiBatchApp {
             created: Instant::now(),
             action_open_dir: open_dir,
             action_open_url: None,
+            action_install_update: false,
+            sticky: false,
         });
     }
 
-    fn show_update_toast(&mut self, version: &str, url: String) {
+    fn show_update_toast(&mut self, info: &UpdateInfo) {
         self.toast = Some(ToastMessage {
-            text: format!("Yeni sürüm mevcut: {version} (mevcut: v{CURRENT_VERSION})"),
+            text: format!(
+                "Yeni sürüm mevcut: {} (mevcut: v{})",
+                info.latest_version, CURRENT_VERSION
+            ),
             kind: LogLevel::Info,
             created: Instant::now(),
             action_open_dir: None,
-            action_open_url: Some(url),
+            action_open_url: Some(info.html_url.clone()),
+            action_install_update: info.download_url.is_some(),
+            sticky: true,
+        });
+    }
+
+    fn start_self_update(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        if self.control.is_running() {
+            self.show_toast(
+                "Önce devam eden çeviri işlemini bitirin veya iptal edin.",
+                LogLevel::Warn,
+                None,
+            );
+            return;
+        }
+        let Some(ref info) = self.available_update else {
+            return;
+        };
+        let Some(url) = info.download_url.clone() else {
+            let _ = open::that(&info.html_url);
+            return;
+        };
+
+        let expected_size = info.asset_size;
+        let version = info.latest_version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_progress = Some((0, expected_size));
+        self.update_installing = false;
+        self.settings_modal.update_busy = true;
+        self.settings_modal.update_status = Some(format!("{version} indiriliyor..."));
+        self.status_line = format!("Güncelleme indiriliyor ({version})...");
+        self.push_log(LogLevel::Info, format!("Otomatik güncelleme başladı: {version}"));
+        self.toast = None;
+
+        self.rt.spawn(async move {
+            download_and_apply_update(url, expected_size, tx).await;
         });
     }
 
@@ -610,12 +671,19 @@ impl ToriiBatchApp {
                                 "Yeni sürüm mevcut: {} (mevcut: v{})",
                                 info.latest_version, CURRENT_VERSION
                             );
+                            self.available_update = Some(info.clone());
+                            self.settings_modal.available_update = Some(info.clone());
                             self.settings_modal.update_status = Some(msg.clone());
                             self.push_log(LogLevel::Info, msg);
-                            self.show_update_toast(&info.latest_version, info.html_url);
-                        } else if manual {
-                            self.settings_modal.update_status =
-                                Some(format!("Güncel sürüm kullanılıyor (v{CURRENT_VERSION})."));
+                            self.show_update_toast(&info);
+                        } else {
+                            self.available_update = None;
+                            self.settings_modal.available_update = None;
+                            if manual {
+                                self.settings_modal.update_status = Some(format!(
+                                    "Güncel sürüm kullanılıyor (v{CURRENT_VERSION})."
+                                ));
+                            }
                         }
                     }
                     Err(e) => {
@@ -720,7 +788,66 @@ impl ToriiBatchApp {
             }
         }
 
+        // Poll self-update progress
+        let mut update_finished = false;
+        let mut update_events = Vec::new();
+        if let Some(ref rx) = self.update_rx {
+            while let Ok(ev) = rx.try_recv() {
+                update_events.push(ev);
+            }
+        }
+        for ev in update_events {
+            match ev {
+                SelfUpdateProgress::Downloading { downloaded, total } => {
+                    self.update_progress = Some((downloaded, total));
+                    let dl_mb = downloaded as f64 / 1_048_576.0;
+                    let text = match total {
+                        Some(t) if t > 0 => {
+                            let pct = (downloaded as f64 / t as f64) * 100.0;
+                            format!(
+                                "Güncelleme indiriliyor: {:.1}/{:.1} MB ({:.0}%)",
+                                dl_mb,
+                                t as f64 / 1_048_576.0,
+                                pct
+                            )
+                        }
+                        _ => format!("Güncelleme indiriliyor: {:.1} MB", dl_mb),
+                    };
+                    self.status_line = text.clone();
+                    self.settings_modal.update_status = Some(text);
+                }
+                SelfUpdateProgress::Installing => {
+                    self.update_installing = true;
+                    let text = "Güncelleme doğrulanıyor ve kuruluyor...".to_string();
+                    self.status_line = text.clone();
+                    self.settings_modal.update_status = Some(text);
+                }
+                SelfUpdateProgress::DoneRestarting => {
+                    update_finished = true;
+                    self.pending_restart_close = true;
+                    self.push_log(
+                        LogLevel::Info,
+                        "Güncelleme tamamlandı; yeni sürüm başlatıldı, bu pencere kapanıyor.",
+                    );
+                }
+                SelfUpdateProgress::Failed(err) => {
+                    update_finished = true;
+                    self.update_progress = None;
+                    self.update_installing = false;
+                    self.settings_modal.update_busy = false;
+                    self.settings_modal.update_status = Some(format!("Güncelleme hatası: {err}"));
+                    self.status_line = "Güncelleme başarısız".into();
+                    self.push_log(LogLevel::Error, format!("Otomatik güncelleme hatası: {err}"));
+                    self.show_toast(format!("Güncelleme hatası: {err}"), LogLevel::Error, None);
+                }
+            }
+        }
+        if update_finished {
+            self.update_rx = None;
+        }
+
         if let Some(ref t) = self.toast
+            && !t.sticky
             && t.created.elapsed() > Duration::from_secs(7)
         {
             self.toast = None;
@@ -900,6 +1027,41 @@ impl ToriiBatchApp {
                     .stroke(egui::Stroke::new(1.0_f32, p.border)),
             )
             .show(ctx, |ui| {
+                if let Some((dl, total)) = self.update_progress {
+                    egui::Frame::NONE
+                        .fill(p.bg_elevated)
+                        .stroke(egui::Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            let frac = match total {
+                                Some(t) if t > 0 => (dl as f32 / t as f32).clamp(0.0, 1.0),
+                                _ => 0.0,
+                            };
+                            let label = if self.update_installing {
+                                "Güncelleme doğrulanıyor ve kuruluyor...".to_string()
+                            } else if let Some(t) = total
+                                && t > 0
+                            {
+                                format!(
+                                    "Güncelleme indiriliyor: {:.1} / {:.1} MB ({:.0}%)",
+                                    dl as f64 / 1_048_576.0,
+                                    t as f64 / 1_048_576.0,
+                                    frac * 100.0
+                                )
+                            } else {
+                                format!("Güncelleme indiriliyor: {:.1} MB", dl as f64 / 1_048_576.0)
+                            };
+                            ui.label(RichText::new(label).color(p.text_primary));
+                            ui.add(
+                                ProgressBar::new(frac)
+                                    .fill(p.accent)
+                                    .desired_height(8.0),
+                            );
+                        });
+                    ui.add_space(6.0);
+                }
+
                 if let Some(toast) = self.toast.clone() {
                     let accent = match toast.kind {
                         LogLevel::Info => p.success,
@@ -924,9 +1086,21 @@ impl ToriiBatchApp {
                                         let _ = open::that(&dir);
                                     }
                                     if let Some(url) = toast.action_open_url
-                                        && ui.small_button("İndir").clicked()
+                                        && ui.small_button("Release Sayfası").clicked()
                                     {
                                         let _ = open::that(&url);
+                                    }
+                                    if toast.action_install_update {
+                                        let btn = egui::Button::new(
+                                            RichText::new("Şimdi Güncelle")
+                                                .color(p.accent_text)
+                                                .strong(),
+                                        )
+                                        .fill(p.accent)
+                                        .small();
+                                        if ui.add(btn).clicked() {
+                                            self.start_self_update();
+                                        }
                                     }
                                 });
                             });
@@ -1567,6 +1741,9 @@ impl ToriiBatchApp {
                 SettingsAction::CheckUpdatesNow => {
                     self.trigger_update_check(true);
                 }
+                SettingsAction::InstallUpdateNow => {
+                    self.start_self_update();
+                }
             }
         }
 
@@ -1768,6 +1945,12 @@ impl eframe::App for ToriiBatchApp {
         }
 
         self.poll_events();
+        if self.pending_restart_close {
+            self.pending_restart_close = false;
+            self.tray.shutdown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
                 TrayCommand::ShowWindow => {
@@ -1793,8 +1976,9 @@ impl eframe::App for ToriiBatchApp {
         self.draw_right_panel(ctx, p);
         self.handle_modals(ctx, p);
 
-        // Poll tray events even when idle
+        // Poll tray & updater events even when idle
         ctx.request_repaint_after(Duration::from_millis(if self.control.is_running()
+            || self.update_rx.is_some()
             || self.account_modal.busy
             || self.single_tools_modal.busy
             || self.toast.is_some()

@@ -175,7 +175,7 @@ pub async fn run_batch(
             &tx,
             EngineEvent::Log {
                 level: LogLevel::Warn,
-                message: "Cevrilecek bolum bulunamadi.".into(),
+                message: "Çevrilecek bölüm bulunamadı.".into(),
             },
         );
         control.mark_finished();
@@ -196,7 +196,7 @@ pub async fn run_batch(
         EngineEvent::Log {
             level: LogLevel::Info,
             message: format!(
-                "Ceviri basliyor: {} bolum, {} sayfa.",
+                "Çeviri başlıyor: {} bölüm, {} sayfa.",
                 chapters.len(),
                 total_pages
             ),
@@ -316,11 +316,16 @@ async fn process_chapter(
 ) {
     let output_dir = build_output_path(&chapter, &source_root, &output_root);
     if let Err(e) = fs::create_dir_all(&output_dir) {
+        {
+            let mut g = counters.lock().await;
+            g.failed += chapter.page_count;
+            g.pages_left = g.pages_left.saturating_sub(chapter.page_count);
+        }
         emit(
             &tx,
             EngineEvent::ErrorOccurred {
                 chapter_name: chapter.name.clone(),
-                error: format!("Cikti klasoru olusturulamadi: {e}"),
+                error: format!("Çıktı klasörü oluşturulamadı: {e}"),
                 source_path: PathBuf::new(),
             },
         );
@@ -356,7 +361,7 @@ async fn process_chapter(
         &tx,
         EngineEvent::Log {
             level: LogLevel::Info,
-            message: format!("[{}] Basladi — {} sayfa.", chapter.name, total),
+            message: format!("[{}] Başladı — {} sayfa.", chapter.name, total),
         },
     );
 
@@ -366,7 +371,7 @@ async fn process_chapter(
                 &tx,
                 EngineEvent::Log {
                     level: LogLevel::Warn,
-                    message: format!("[{}] Iptal: kalan sayfalar atlandi.", chapter.name),
+                    message: format!("[{}] İptal: kalan sayfalar atlandı.", chapter.name),
                 },
             );
             cleanup_tmp_files(&output_dir);
@@ -396,7 +401,7 @@ async fn process_chapter(
             EngineEvent::Log {
                 level: LogLevel::Info,
                 message: format!(
-                    "[{}] Sayfa {}/{}: {} cevriliyor...",
+                    "[{}] Sayfa {}/{}: {} çevriliyor...",
                     chapter.name,
                     idx + 1,
                     total,
@@ -427,7 +432,7 @@ async fn process_chapter(
         if !resp.success {
             let err_msg = resp
                 .error
-                .unwrap_or_else(|| "API istegi basarisiz".to_string());
+                .unwrap_or_else(|| "API isteği başarısız".to_string());
             failed += 1;
             consecutive_errors += 1;
             emit(
@@ -435,7 +440,7 @@ async fn process_chapter(
                 EngineEvent::Log {
                     level: LogLevel::Error,
                     message: format!(
-                        "[{}] Sayfa {} basarisiz: {}",
+                        "[{}] Sayfa {} başarısız: {}",
                         chapter.name,
                         idx + 1,
                         err_msg
@@ -575,7 +580,7 @@ async fn process_chapter(
             EngineEvent::Log {
                 level: LogLevel::Info,
                 message: format!(
-                    "[{}] Sayfa {} tamamlandi ({:.1}s).",
+                    "[{}] Sayfa {} tamamlandı ({:.1}s).",
                     chapter.name,
                     idx + 1,
                     elapsed
@@ -615,7 +620,7 @@ async fn process_chapter(
                 LogLevel::Warn
             },
             message: format!(
-                "[{}] Bitti — {} basarili, {} hatali.",
+                "[{}] Bitti — {} başarılı, {} hatalı.",
                 chapter.name, completed, failed
             ),
         },
