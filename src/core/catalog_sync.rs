@@ -12,6 +12,7 @@ pub const CATALOG_URL: &str = "https://toriitranslate.com/api";
 const FONT_CODE_TO_NAME: &[(&str, &str)] = &[
     ("noto", "NotoSans"),
     ("wildwords", "WildWords"),
+    ("cdxstarstreak", "CDXStarstreak"),
     ("badcomic", "BadComic"),
     ("mashanzheng", "MaShanZheng"),
     ("komika", "KomikaJam"),
@@ -80,6 +81,7 @@ pub struct CatalogResult {
     pub success: bool,
     pub models: Vec<String>,
     pub fonts: Vec<String>,
+    pub languages: Vec<String>,
     pub added_models: Vec<String>,
     pub added_fonts: Vec<String>,
     pub removed_models: Vec<String>,
@@ -149,6 +151,13 @@ pub fn parse_model_costs(html: &str) -> std::collections::HashMap<String, f64> {
     costs
 }
 
+pub fn parse_languages(html: &str) -> Vec<String> {
+    extract_options(html, "target_lang_select")
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
 pub fn parse_catalog(html: &str) -> (Vec<String>, Vec<String>) {
     let model_codes = extract_options(html, "translator_select");
     let font_codes = extract_options(html, "font_select");
@@ -182,9 +191,16 @@ fn merge_catalog(
     }
 
     let remote_migrated: Vec<String> = remote.iter().map(|s| migrate_translator_code(s)).collect();
+    let contains_ci = |list: &[String], needle: &str| -> bool {
+        list.iter().any(|x| x.eq_ignore_ascii_case(needle))
+    };
     let custom: Vec<String> = current
         .iter()
-        .filter(|item| !item.is_empty() && !defaults.contains(item) && !remote_migrated.contains(item))
+        .filter(|item| {
+            !item.is_empty()
+                && !contains_ci(defaults, item)
+                && !contains_ci(&remote_migrated, item)
+        })
         .cloned()
         .collect();
 
@@ -193,12 +209,12 @@ fn merge_catalog(
 
     let added: Vec<String> = remote_migrated
         .iter()
-        .filter(|item| !current.contains(item))
+        .filter(|item| !contains_ci(current, item))
         .cloned()
         .collect();
     let removed: Vec<String> = current
         .iter()
-        .filter(|item| defaults.contains(item) && !remote_migrated.contains(item))
+        .filter(|item| contains_ci(defaults, item) && !contains_ci(&remote_migrated, item))
         .cloned()
         .collect();
 
@@ -236,6 +252,7 @@ pub async fn sync_catalog(settings: &mut AppSettings, url: &str) -> CatalogResul
         }
     };
     let (remote_models, remote_fonts) = parse_catalog(&html);
+    let remote_langs = parse_languages(&html);
     let parsed_costs = parse_model_costs(&html);
     for (k, v) in parsed_costs {
         settings.model_credit_costs.insert(k, v);
@@ -258,6 +275,14 @@ pub async fn sync_catalog(settings: &mut AppSettings, url: &str) -> CatalogResul
     let (fonts, added_fonts, _) =
         merge_catalog(&settings.font_options, &remote_fonts, &default_fonts);
 
+    // Keep pinned popular languages first, append any newly supported Torii languages
+    let mut langs = settings.language_options.clone();
+    for lang in remote_langs {
+        if !lang.is_empty() && !langs.contains(&lang) {
+            langs.push(lang);
+        }
+    }
+
     let orig_selected = settings.translator.trim().to_string();
     let selected = migrate_translator_code(&orig_selected);
     if !selected.is_empty()
@@ -274,13 +299,15 @@ pub async fn sync_catalog(settings: &mut AppSettings, url: &str) -> CatalogResul
 
     settings.translator_options = models.clone();
     settings.font_options = fonts.clone();
+    settings.language_options = langs.clone();
     settings.catalog_last_sync = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let _ = settings.save();
 
     info!(
-        "Torii katalogu guncellendi: {} model, {} font ({} yeni model, {} yeni font).",
+        "Torii katalogu guncellendi: {} model, {} font, {} dil ({} yeni model, {} yeni font).",
         models.len(),
         fonts.len(),
+        langs.len(),
         added_models.len(),
         added_fonts.len()
     );
@@ -288,6 +315,7 @@ pub async fn sync_catalog(settings: &mut AppSettings, url: &str) -> CatalogResul
     res.success = true;
     res.models = models;
     res.fonts = fonts;
+    res.languages = langs;
     res.added_models = added_models;
     res.added_fonts = added_fonts;
     res.removed_models = removed_models;

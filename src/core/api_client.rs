@@ -22,7 +22,8 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_CONTEXT_CHARS: usize = 10_000;
-pub const MAX_CUSTOM_PROMPT_CHARS: usize = 1_000;
+pub const MAX_CUSTOM_PROMPT_CHARS: usize = 2_000;
+pub const MAX_GLOSSARY_CHARS: usize = 12_000;
 pub const MAX_COLORIZE_PROMPT_CHARS: usize = 2_100;
 pub const MIN_FONT_SIZE_MIN: u32 = 6;
 pub const MIN_FONT_SIZE_MAX: u32 = 100;
@@ -46,6 +47,7 @@ pub const USAGE_SCOPES: &[&str] = &["key", "api", "account"];
 const FONT_NAME_TO_CODE: &[(&str, &str)] = &[
     ("notosans", "noto"),
     ("wildwords", "wildwords"),
+    ("cdxstarstreak", "cdxstarstreak"),
     ("badcomic", "badcomic"),
     ("mashanzheng", "mashanzheng"),
     ("komikajam", "komika"),
@@ -229,6 +231,7 @@ pub struct TranslateParams {
     pub min_font_size: Option<u32>,
     pub bubbles_only: bool,
     pub custom_prompt: String,
+    pub glossary: String,
     pub context: Option<String>,
     pub use_context: bool,
     pub reasoning_effort: Option<String>,
@@ -686,6 +689,12 @@ impl ToriiApiClient {
             .chars()
             .take(MAX_CUSTOM_PROMPT_CHARS)
             .collect();
+        let glossary: String = params
+            .glossary
+            .trim()
+            .chars()
+            .take(MAX_GLOSSARY_CHARS)
+            .collect();
         let ctx = normalize_context(params.context.as_deref());
         let font_code = resolve_font_code(if params.font.trim().is_empty() {
             "NotoSans"
@@ -741,6 +750,9 @@ impl ToriiApiClient {
                     if !prompt.is_empty() {
                         form = form.text("custom_prompt", prompt.clone());
                     }
+                    if !glossary.is_empty() {
+                        form = form.text("glossary", glossary.clone());
+                    }
                     form = self.apply_byok(form);
                     client.post(&url).multipart(form)
                 },
@@ -763,6 +775,77 @@ impl ToriiApiClient {
             info!("BYOK basarisiz oldu, Torii modeli kullanildi: {} ({})", fb, reason);
         }
         res
+    }
+
+    /// Translates raw text strings via POST /api/v2/upload (`texts` JSON array).
+    pub async fn translate_texts(
+        &self,
+        texts: &[String],
+        params: &TranslateParams,
+    ) -> ApiResult {
+        if texts.is_empty() {
+            return ApiResult::err("Çevrilecek en az bir metin gerekli.", None);
+        }
+        let target_lang = params.target_lang.trim();
+        if target_lang.is_empty() {
+            return ApiResult::err("Hedef dil (target_lang) boş olamaz.", None);
+        }
+        if let Some(byok_err) = self.byok_error() {
+            return ApiResult::err(byok_err, None);
+        }
+
+        let translator = {
+            let t = params.translator.trim();
+            if t.is_empty() { DEFAULT_TRANSLATOR } else { t }
+        };
+        let effort = params
+            .reasoning_effort
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| REASONING_EFFORTS.contains(&s.as_str()) && s != "none");
+        let prompt: String = params
+            .custom_prompt
+            .trim()
+            .chars()
+            .take(MAX_CUSTOM_PROMPT_CHARS)
+            .collect();
+        let glossary: String = params
+            .glossary
+            .trim()
+            .chars()
+            .take(MAX_GLOSSARY_CHARS)
+            .collect();
+        let ctx = normalize_context(params.context.as_deref());
+        let texts_json = serde_json::to_string(texts).unwrap_or_else(|_| "[]".to_string());
+        let url = format!("{BASE_URL}/api/v2/upload");
+
+        let (status, body, headers) = self
+            .send_with_retry(
+                |client| {
+                    let mut form = Form::new()
+                        .text("texts", texts_json.clone())
+                        .text("target_lang", target_lang.to_string())
+                        .text("translator", translator.to_string());
+                    if let Some(ref eff) = effort {
+                        form = form.text("reasoning_effort", eff.clone());
+                    }
+                    if params.use_context {
+                        form = form.text("context", ctx.clone());
+                    }
+                    if !prompt.is_empty() {
+                        form = form.text("custom_prompt", prompt.clone());
+                    }
+                    if !glossary.is_empty() {
+                        form = form.text("glossary", glossary.clone());
+                    }
+                    form = self.apply_byok(form);
+                    client.post(&url).multipart(form)
+                },
+                true,
+            )
+            .await;
+
+        self.finish_request(status, body, &headers)
     }
 
     pub async fn get_credits(&self) -> Result<f64, String> {
@@ -998,29 +1081,53 @@ impl ToriiApiClient {
         let mime = content_type_for(image_path);
         let url = format!("{BASE_URL}/api/colorize");
 
-        let (status, body, headers) = self
-            .send_with_retry(
-                |client| {
-                    let part = Part::bytes(image_bytes.clone())
-                        .file_name(file_name.clone())
-                        .mime_str(mime)
-                        .expect("valid mime");
-                    let mut form = Form::new()
-                        .part("image", part)
-                        .text("colorize_model", chosen.clone());
-                    if !hint.is_empty() {
-                        form = form.text("colorize_prompt", hint.clone());
-                    }
-                    if let Some(field) = byok_field {
-                        form = form.text(field, own_key.clone());
-                    }
-                    client.post(&url).multipart(form)
-                },
-                true,
-            )
-            .await;
+        // Live Torii docs: `local` colorize runs 1 image at a time globally and returns "busy";
+        // retry up to 3 times after a short delay when busy.
+        let max_busy_retries = if chosen == "local" { 3 } else { 0 };
+        let mut busy_attempt = 0usize;
 
-        self.finish_request(status, body, &headers)
+        loop {
+            let (status, body, headers) = self
+                .send_with_retry(
+                    |client| {
+                        let part = Part::bytes(image_bytes.clone())
+                            .file_name(file_name.clone())
+                            .mime_str(mime)
+                            .expect("valid mime");
+                        let mut form = Form::new()
+                            .part("image", part)
+                            .text("colorize_model", chosen.clone());
+                        if !hint.is_empty() {
+                            form = form.text("colorize_prompt", hint.clone());
+                        }
+                        if let Some(field) = byok_field {
+                            form = form.text(field, own_key.clone());
+                        }
+                        client.post(&url).multipart(form)
+                    },
+                    true,
+                )
+                .await;
+
+            let res = self.finish_request(status, body, &headers);
+            let is_busy = !res.success
+                && res
+                    .error
+                    .as_deref()
+                    .map(|e| e.to_ascii_lowercase().contains("busy"))
+                    .unwrap_or(false);
+            if is_busy && busy_attempt < max_busy_retries {
+                busy_attempt += 1;
+                let wait = 2.5 + Self::jitter_secs();
+                info!(
+                    "Colorize local meşgul, {}/{} yeniden deneme ({:.1}s)...",
+                    busy_attempt, max_busy_retries, wait
+                );
+                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                continue;
+            }
+            return res;
+        }
     }
 
     pub async fn get_usage(
@@ -1098,6 +1205,9 @@ mod tests {
             "shantellsansinformal"
         );
         assert_eq!(resolve_font_code("FiraGO"), "firago");
+        assert_eq!(resolve_font_code("CDXStarstreak"), "cdxstarstreak");
+        assert_eq!(MAX_CUSTOM_PROMPT_CHARS, 2_000);
+        assert_eq!(MAX_GLOSSARY_CHARS, 12_000);
     }
 
     #[test]

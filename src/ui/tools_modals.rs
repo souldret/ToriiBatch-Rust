@@ -205,7 +205,12 @@ pub enum AccountTab {
 
 #[derive(Debug, Clone)]
 pub enum AccountAction {
-    FetchUsage { days: u32, scope: String },
+    FetchUsage {
+        days: u32,
+        scope: String,
+        key_id: Option<String>,
+        by_key: bool,
+    },
     FetchKeys,
     ShareCredits { email: String, amount: i64 },
 }
@@ -215,6 +220,8 @@ pub struct AccountModalState {
     pub tab: AccountTab,
     pub usage_days: u32,
     pub usage_scope: String,
+    pub usage_key_id: String,
+    pub usage_by_key: bool,
     pub usage_output: String,
     pub keys_output: String,
     pub share_email: String,
@@ -230,6 +237,8 @@ impl Default for AccountModalState {
             tab: AccountTab::Usage,
             usage_days: 30,
             usage_scope: "key".to_string(),
+            usage_key_id: String::new(),
+            usage_by_key: false,
             usage_output: String::new(),
             keys_output: String::new(),
             share_email: String::new(),
@@ -313,15 +322,28 @@ impl AccountModalState {
                                             );
                                         }
                                     });
+                                if self.usage_scope == "key" {
+                                    ui.label("Key ID:");
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.usage_key_id)
+                                            .desired_width(140.0)
+                                            .hint_text("opsiyonel (16 hex)"),
+                                    );
+                                } else if self.usage_scope == "api" {
+                                    ui.checkbox(&mut self.usage_by_key, "Anahtara göre böl (by_key)");
+                                }
                                 if ui
                                     .add_enabled(!self.busy, egui::Button::new("Kullanımı Getir"))
                                     .clicked()
                                 {
                                     self.busy = true;
                                     self.usage_output = "Sorgulanıyor...".into();
+                                    let kid = self.usage_key_id.trim().to_string();
                                     action = Some(AccountAction::FetchUsage {
                                         days: self.usage_days,
                                         scope: self.usage_scope.clone(),
+                                        key_id: if kid.is_empty() { None } else { Some(kid) },
+                                        by_key: self.usage_by_key,
                                     });
                                 }
                             });
@@ -427,6 +449,7 @@ impl AccountModalState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SingleToolTab {
     TranslatePreview,
+    TextTranslate,
     Ocr,
     Colorize,
     Inpaint,
@@ -438,6 +461,9 @@ pub enum SingleToolAction {
     TranslatePreview {
         image: PathBuf,
         output: PathBuf,
+    },
+    TranslateText {
+        texts: Vec<String>,
     },
     Ocr {
         image: PathBuf,
@@ -467,6 +493,8 @@ pub struct SingleToolsModalState {
     pub image_path: String,
     pub mask_path: String,
     pub typeset_json: String,
+    pub text_input: String,
+    pub text_output: String,
     pub colorize_model: String,
     pub colorize_prompt: String,
     pub colorize_byok_key: String,
@@ -486,6 +514,8 @@ impl Default for SingleToolsModalState {
             typeset_json:
                 "[{\"x\": 50, \"y\": 50, \"width\": 200, \"height\": 80, \"text\": \"Merhaba!\"}]"
                     .to_string(),
+            text_input: String::new(),
+            text_output: String::new(),
             colorize_model: "muse".to_string(),
             colorize_prompt: String::new(),
             colorize_byok_key: String::new(),
@@ -539,6 +569,11 @@ impl SingleToolsModalState {
                                 SingleToolTab::TranslatePreview,
                                 "Tek Sayfa Çeviri",
                             );
+                            ui.selectable_value(
+                                &mut self.tab,
+                                SingleToolTab::TextTranslate,
+                                "Metin Çevirisi",
+                            );
                             ui.selectable_value(&mut self.tab, SingleToolTab::Ocr, "OCR");
                             ui.selectable_value(
                                 &mut self.tab,
@@ -584,32 +619,83 @@ impl SingleToolsModalState {
                             .inner_margin(egui::Margin::same(18)),
                     )
                     .show(vctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Görsel:");
-                            let w = (ui.available_width() - 80.0).max(180.0);
-                            ui.add(
-                                TextEdit::singleline(&mut self.image_path)
-                                    .desired_width(w)
-                                    .hint_text("Görsel dosyası seçin..."),
-                            );
-                            if ui
-                                .add(egui::Button::new("Seç...").min_size([70.0, 28.0].into()))
-                                .clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .add_filter(
-                                        "Görseller",
-                                        &["png", "jpg", "jpeg", "webp", "bmp", "avif"],
-                                    )
-                                    .pick_file()
-                            {
-                                self.image_path = path.to_string_lossy().to_string();
-                            }
-                        });
-
-                        ui.add_space(10.0);
+                        if self.tab != SingleToolTab::TextTranslate {
+                            ui.horizontal(|ui| {
+                                ui.label("Görsel:");
+                                let w = (ui.available_width() - 80.0).max(180.0);
+                                ui.add(
+                                    TextEdit::singleline(&mut self.image_path)
+                                        .desired_width(w)
+                                        .hint_text("Görsel dosyası seçin..."),
+                                );
+                                if ui
+                                    .add(egui::Button::new("Seç...").min_size([70.0, 28.0].into()))
+                                    .clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter(
+                                            "Görseller",
+                                            &["png", "jpg", "jpeg", "webp", "bmp", "avif"],
+                                        )
+                                        .pick_file()
+                                {
+                                    self.image_path = path.to_string_lossy().to_string();
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
                         ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| match self.tab {
+                                SingleToolTab::TextTranslate => {
+                                    ui.label(
+                                        RichText::new(
+                                            "Her satır ayrı bir metin olarak POST /api/v2/upload (texts) ile çevrilir. Ayarlardaki hedef dil, model, prompt ve sözlük (glossary) kullanılır.",
+                                        )
+                                        .small()
+                                        .color(p.text_secondary),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("Kaynak Metinler (her satır bir girdi)").strong());
+                                    ui.add(
+                                        TextEdit::multiline(&mut self.text_input)
+                                            .desired_rows(6)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Hello world!\nSee you tomorrow."),
+                                    );
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new("Metinleri Çevir")
+                                                .min_size([150.0, 32.0].into()),
+                                        )
+                                        .clicked()
+                                    {
+                                        let lines: Vec<String> = self
+                                            .text_input
+                                            .lines()
+                                            .map(|l| l.trim().to_string())
+                                            .filter(|l| !l.is_empty())
+                                            .collect();
+                                        if lines.is_empty() {
+                                            self.status_text =
+                                                "Çevrilecek en az bir satır girin.".into();
+                                        } else {
+                                            self.busy = true;
+                                            self.status_text = "Metinler çevriliyor...".into();
+                                            self.text_output.clear();
+                                            action =
+                                                Some(SingleToolAction::TranslateText { texts: lines });
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Çeviri Sonucu").strong());
+                                    ui.add(
+                                        TextEdit::multiline(&mut self.text_output)
+                                            .desired_rows(6)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
                                 SingleToolTab::TranslatePreview => {
                                     ui.label(
                                         RichText::new(

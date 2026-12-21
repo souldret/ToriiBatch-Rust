@@ -52,6 +52,7 @@ enum BgResult {
     KeysFetched(Result<String, String>),
     ShareFinished(Result<String, String>),
     SingleTranslateDone(Result<PathBuf, String>, Option<f64>),
+    SingleTextTranslateDone(Result<String, String>, Option<f64>),
     SingleOcrDone(Result<String, String>, Option<f64>),
     SingleColorizeDone(Result<PathBuf, String>, Option<f64>),
     SingleInpaintDone(Result<PathBuf, String>, Option<f64>),
@@ -100,6 +101,7 @@ pub struct ToriiBatchApp {
     // Session tracking
     session_started_at: f64,
     session_start_credits: Option<f64>,
+    session_credits_used: f64,
 
     // Logs & toast
     logs: Vec<LogEntry>,
@@ -154,6 +156,7 @@ impl ToriiBatchApp {
             status_line: "Hazır".to_string(),
             session_started_at: 0.0,
             session_start_credits: None,
+            session_credits_used: 0.0,
             logs: Vec::new(),
             log_filter: String::new(),
             toast: None,
@@ -370,6 +373,9 @@ impl ToriiBatchApp {
                     retry_ch.page_count = paths.len();
                     retry_ch.status = ChapterStatus::Pending;
                     ch.status = ChapterStatus::Pending;
+                    ch.progress = 0.0;
+                    ch.completed_pages = 0;
+                    ch.error_message = None;
                     to_run.push(retry_ch);
                 }
             }
@@ -438,6 +444,7 @@ impl ToriiBatchApp {
         self.status_line = "Çevriliyor...".to_string();
         self.session_started_at = now_unix();
         self.session_start_credits = self.credits;
+        self.session_credits_used = 0.0;
 
         self.control.reset_for_run();
         let (tx, rx) = mpsc::channel();
@@ -518,8 +525,11 @@ impl ToriiBatchApp {
                         }
                     }
                 }
-                EngineEvent::ImageTranslated { .. } => {
+                EngineEvent::ImageTranslated { credits_used, .. } => {
                     self.successful_pages += 1;
+                    if let Some(cu) = credits_used {
+                        self.session_credits_used += cu;
+                    }
                 }
                 EngineEvent::Log { level, message } => {
                     self.push_log(level, message);
@@ -558,9 +568,13 @@ impl ToriiBatchApp {
                     engine_finished = true;
                     self.eta_secs = None;
                     let ended_at = now_unix();
-                    let credits_spent = match (self.session_start_credits, self.credits) {
-                        (Some(start), Some(end)) => (start - end).max(0.0),
-                        _ => 0.0,
+                    let credits_spent = if self.session_credits_used > 0.0 {
+                        self.session_credits_used
+                    } else {
+                        match (self.session_start_credits, self.credits) {
+                            (Some(start), Some(end)) => (start - end).max(0.0),
+                            _ => 0.0,
+                        }
                     };
                     if successful + failed > 0 {
                         self.history.add_session(
@@ -643,10 +657,12 @@ impl ToriiBatchApp {
                     if cat.success {
                         self.settings.translator_options = updated.translator_options.clone();
                         self.settings.font_options = updated.font_options.clone();
+                        self.settings.language_options = updated.language_options.clone();
                         self.settings.catalog_last_sync = updated.catalog_last_sync.clone();
                         self.settings.model_credit_costs = updated.model_credit_costs.clone();
                         self.settings_modal.draft.translator_options = updated.translator_options;
                         self.settings_modal.draft.font_options = updated.font_options;
+                        self.settings_modal.draft.language_options = updated.language_options;
                         self.settings_modal.draft.catalog_last_sync = updated.catalog_last_sync;
                         self.settings_modal.draft.model_credit_costs = updated.model_credit_costs;
                         let msg = format!(
@@ -726,6 +742,19 @@ impl ToriiBatchApp {
                             self.single_tools_modal.status_text =
                                 format!("Kaydedildi: {}", path.display());
                             self.single_tools_modal.last_saved_output = Some(path);
+                        }
+                        Err(e) => self.single_tools_modal.status_text = format!("Hata: {e}"),
+                    }
+                }
+                BgResult::SingleTextTranslateDone(res, cr) => {
+                    self.single_tools_modal.busy = false;
+                    if let Some(c) = cr {
+                        self.credits = Some(c);
+                    }
+                    match res {
+                        Ok(text) => {
+                            self.single_tools_modal.status_text = "Metin çevirisi tamamlandı.".into();
+                            self.single_tools_modal.text_output = text;
                         }
                         Err(e) => self.single_tools_modal.status_text = format!("Hata: {e}"),
                     }
@@ -1753,9 +1782,16 @@ impl ToriiBatchApp {
             let client = ToriiApiClient::from_settings(&self.settings);
             let tx = self.bg_tx.clone();
             match act {
-                AccountAction::FetchUsage { days, scope } => {
+                AccountAction::FetchUsage {
+                    days,
+                    scope,
+                    key_id,
+                    by_key,
+                } => {
                     self.rt.spawn(async move {
-                        let res = client.get_usage(days, &scope, None, false).await;
+                        let res = client
+                            .get_usage(days, &scope, key_id.as_deref(), by_key)
+                            .await;
                         let out = if res.success {
                             Ok(serde_json::to_string_pretty(&res.data).unwrap_or_default())
                         } else {
@@ -1808,6 +1844,7 @@ impl ToriiBatchApp {
                             min_font_size: s.min_font_size,
                             bubbles_only: s.bubbles_only,
                             custom_prompt: s.custom_prompt,
+                            glossary: s.glossary,
                             context: Some("None".into()),
                             use_context: false,
                             reasoning_effort: Some(s.reasoning_effort),
@@ -1824,6 +1861,46 @@ impl ToriiBatchApp {
                             Err(res.error.unwrap_or_else(|| "Çeviri başarısız.".into()))
                         };
                         let _ = tx.send(BgResult::SingleTranslateDone(outcome, cr));
+                    });
+                }
+                SingleToolAction::TranslateText { texts } => {
+                    let s = self.settings.clone();
+                    self.rt.spawn(async move {
+                        let params = TranslateParams {
+                            target_lang: s.target_lang,
+                            translator: s.translator,
+                            font: s.font,
+                            text_align: s.text_align,
+                            stroke_disabled: s.stroke_disabled,
+                            min_font_size: s.min_font_size,
+                            bubbles_only: s.bubbles_only,
+                            custom_prompt: s.custom_prompt,
+                            glossary: s.glossary,
+                            context: Some("None".into()),
+                            use_context: false,
+                            reasoning_effort: Some(s.reasoning_effort),
+                            source_langs_whitelist: s.source_langs_whitelist,
+                        };
+                        let res = client.translate_texts(&texts, &params).await;
+                        let cr = res.credits_remaining;
+                        let outcome = if res.success {
+                            if let Some(arr) = res.text.as_array() {
+                                let lines: Vec<String> = arr
+                                    .iter()
+                                    .map(|v| {
+                                        v.as_str()
+                                            .map(|s| s.to_string())
+                                            .unwrap_or_else(|| v.to_string())
+                                    })
+                                    .collect();
+                                Ok(lines.join("\n"))
+                            } else {
+                                Ok(serde_json::to_string_pretty(&res.text).unwrap_or_default())
+                            }
+                        } else {
+                            Err(res.error.unwrap_or_else(|| "Metin çevirisi başarısız.".into()))
+                        };
+                        let _ = tx.send(BgResult::SingleTextTranslateDone(outcome, cr));
                     });
                 }
                 SingleToolAction::Ocr { image } => {

@@ -65,6 +65,7 @@ pub fn default_font_options() -> Vec<String> {
     [
         "NotoSans",
         "WildWords",
+        "CDXStarstreak",
         "BadComic",
         "MaShanZheng",
         "KomikaJam",
@@ -183,6 +184,7 @@ pub struct AppSettings {
     pub bubbles_only: bool,
     pub source_langs_whitelist: Vec<String>,
     pub custom_prompt: String,
+    pub glossary: String,
     pub use_context_chain: bool,
     pub source_folder: String,
     pub output_folder: String,
@@ -221,6 +223,7 @@ impl Default for AppSettings {
             bubbles_only: false,
             source_langs_whitelist: Vec::new(),
             custom_prompt: String::new(),
+            glossary: String::new(),
             use_context_chain: true,
             source_folder: String::new(),
             output_folder: String::new(),
@@ -398,6 +401,9 @@ fn reconcile_list(current: &[String], defaults: &[String], migrate_models: bool)
     if current.is_empty() {
         return defaults.to_vec();
     }
+    let contains_ci = |list: &[String], needle: &str| -> bool {
+        list.iter().any(|x| x.eq_ignore_ascii_case(needle))
+    };
     let mut cleaned: Vec<String> = Vec::new();
     for item in current {
         let trimmed = item.trim();
@@ -409,14 +415,14 @@ fn reconcile_list(current: &[String], defaults: &[String], migrate_models: bool)
         } else {
             trimmed.to_string()
         };
-        if !cleaned.contains(&mapped) {
+        if !contains_ci(&cleaned, &mapped) {
             cleaned.push(mapped);
         }
     }
-    let has_extras = cleaned.iter().any(|x| !defaults.contains(x));
+    let has_extras = cleaned.iter().any(|x| !contains_ci(defaults, x));
     if has_extras {
         for d in defaults {
-            if !cleaned.contains(d) {
+            if !contains_ci(&cleaned, d) {
                 cleaned.push(d.clone());
             }
         }

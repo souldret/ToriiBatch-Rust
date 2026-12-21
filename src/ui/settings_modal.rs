@@ -1,6 +1,7 @@
 // language: Rust, file: src/ui/settings_modal.rs, target: Windows, Cargo
 use crate::core::api_client::{
-    BYOK_PROVIDERS, MAX_CUSTOM_PROMPT_CHARS, REASONING_EFFORTS, TEXT_ALIGNS, normalize_lang_list_str,
+    BYOK_PROVIDERS, MAX_CUSTOM_PROMPT_CHARS, MAX_GLOSSARY_CHARS, REASONING_EFFORTS, TEXT_ALIGNS,
+    normalize_lang_list_str,
 };
 use crate::core::settings::AppSettings;
 use crate::core::updater::UpdateInfo;
@@ -236,6 +237,14 @@ impl SettingsModalState {
                 .custom_prompt
                 .chars()
                 .take(MAX_CUSTOM_PROMPT_CHARS)
+                .collect();
+        }
+        if self.draft.glossary.chars().count() > MAX_GLOSSARY_CHARS {
+            self.draft.glossary = self
+                .draft
+                .glossary
+                .chars()
+                .take(MAX_GLOSSARY_CHARS)
                 .collect();
         }
     }
@@ -509,6 +518,41 @@ impl SettingsModalState {
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
                     .hint_text("Örn: Karakter isimlerini koru, doğal Türkçe konuşma dili kullan..."),
+            );
+        });
+
+        ui.add_space(12.0);
+
+        section_card(ui, p, |ui| {
+            let glos_len = self.draft.glossary.chars().count();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Sözlük / Terimler (glossary)").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{glos_len}/{MAX_GLOSSARY_CHARS}"))
+                            .small()
+                            .color(if glos_len > MAX_GLOSSARY_CHARS {
+                                p.error
+                            } else {
+                                p.text_secondary
+                            }),
+                    );
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "JSON dizisi ([{\"key\": \"Ren\", \"value\": \"Erkek karakter...\"}]) veya düz metin satırları girebilirsiniz.",
+                )
+                .small()
+                .color(p.text_secondary),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                TextEdit::multiline(&mut self.draft.glossary)
+                    .code_editor()
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("[{\"key\": \"霊石\", \"value\": \"Ruh taşı. Her yerde aynı çevir.\"}]"),
             );
         });
     }

@@ -41,9 +41,23 @@ pub enum Commands {
         /// Font
         #[arg(short, long)]
         font: Option<String>,
+        /// Sozluk (glossary) JSON veya metin dosyasi
+        #[arg(short, long)]
+        glossary: Option<PathBuf>,
         /// Zaten cevrilmis sayfalari atlama (varsayilan: resume acik)
         #[arg(long)]
         no_resume: bool,
+    },
+    /// Ham metin dizisini cevir (/api/v2/upload texts)
+    TranslateText {
+        /// Cevrilecek metinler
+        texts: Vec<String>,
+        /// Hedef dil (orn: tr, en)
+        #[arg(short, long)]
+        lang: Option<String>,
+        /// Ceviri modeli
+        #[arg(short, long)]
+        model: Option<String>,
     },
     /// Tek gorsel uzerinde OCR calistir
     Ocr { image: PathBuf },
@@ -302,12 +316,47 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
             println!("Typeset gorseli kaydedildi: {}", out.display());
             Ok(())
         }
+        Commands::TranslateText { texts, lang, model } => {
+            if let Some(l) = lang {
+                settings.target_lang = l;
+            }
+            if let Some(m) = model {
+                settings.translator = m;
+            }
+            let client = ToriiApiClient::from_settings(&settings);
+            let params = TranslateParams {
+                target_lang: settings.target_lang.clone(),
+                translator: settings.translator.clone(),
+                font: settings.font.clone(),
+                text_align: settings.text_align.clone(),
+                stroke_disabled: settings.stroke_disabled,
+                min_font_size: settings.min_font_size,
+                bubbles_only: settings.bubbles_only,
+                custom_prompt: settings.custom_prompt.clone(),
+                glossary: settings.glossary.clone(),
+                context: Some("None".into()),
+                use_context: false,
+                reasoning_effort: Some(settings.reasoning_effort.clone()),
+                source_langs_whitelist: settings.source_langs_whitelist.clone(),
+            };
+            let res = client.translate_texts(&texts, &params).await;
+            if res.success {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res.text).unwrap_or_default()
+                );
+                Ok(())
+            } else {
+                Err(res.error.unwrap_or_else(|| "Metin çevirisi başarısız.".into()))
+            }
+        }
         Commands::Translate {
             source,
             output,
             lang,
             model,
             font,
+            glossary,
             no_resume,
         } => {
             if let Some(l) = lang {
@@ -318,6 +367,10 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
             }
             if let Some(f) = font {
                 settings.font = f;
+            }
+            if let Some(gpath) = glossary {
+                settings.glossary = std::fs::read_to_string(&gpath)
+                    .map_err(|e| format!("Sözlük dosyası okunamadı: {e}"))?;
             }
             if no_resume {
                 settings.resume_mode = false;
@@ -345,6 +398,7 @@ pub async fn run_cli(cmd: Commands) -> Result<(), String> {
                     min_font_size: settings.min_font_size,
                     bubbles_only: settings.bubbles_only,
                     custom_prompt: settings.custom_prompt.clone(),
+                    glossary: settings.glossary.clone(),
                     context: Some("None".into()),
                     use_context: false,
                     reasoning_effort: Some(settings.reasoning_effort.clone()),

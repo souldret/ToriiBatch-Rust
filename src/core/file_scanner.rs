@@ -105,7 +105,7 @@ fn collect_images(directory: &Path) -> Vec<PathBuf> {
     files.sort_by(|a, b| {
         let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        natord::compare(na, nb)
+        natord::compare_ignore_case(na, nb)
     });
     files
 }
@@ -128,7 +128,7 @@ pub fn scan_root_folder(root_path: &Path) -> Result<Vec<ChapterInfo>, String> {
         subdirs.sort_by(|a, b| {
             let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            natord::compare(na, nb)
+            natord::compare_ignore_case(na, nb)
         });
         for subdir in subdirs {
             let name = subdir

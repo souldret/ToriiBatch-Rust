@@ -40,6 +40,7 @@ pub enum EngineEvent {
         chapter_name: String,
         source: PathBuf,
         output: PathBuf,
+        credits_used: Option<f64>,
     },
     Log {
         level: LogLevel,
@@ -420,6 +421,7 @@ async fn process_chapter(
             min_font_size: settings.min_font_size,
             bubbles_only: settings.bubbles_only,
             custom_prompt: settings.custom_prompt.clone(),
+            glossary: settings.glossary.clone(),
             context: Some(context.clone()),
             use_context: settings.use_context_chain,
             reasoning_effort: Some(settings.reasoning_effort.clone()),
@@ -564,26 +566,51 @@ async fn process_chapter(
             context = resp.context;
         }
 
+        let credits_used = resp
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("credits_used"))
+            .and_then(|v| v.as_f64());
+        let stack_surcharge = resp
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("stack_surcharge"))
+            .and_then(|v| v.as_f64())
+            .filter(|&v| v > 0.0);
+
         emit(
             &tx,
             EngineEvent::ImageTranslated {
                 chapter_name: chapter.name.clone(),
                 source: source_path.clone(),
                 output: output_path,
+                credits_used,
             },
         );
         if let Some(cr) = resp.credits_remaining {
             emit(&tx, EngineEvent::CreditsUpdated(cr));
         }
+        let cost_note = match (credits_used, stack_surcharge) {
+            (Some(c), Some(s)) => {
+                format!(", {c:.2} kredi, +{s:.2} birleşik sayfa ek ücreti")
+            }
+            (Some(c), None) => format!(", {c:.2} kredi"),
+            _ => String::new(),
+        };
         emit(
             &tx,
             EngineEvent::Log {
-                level: LogLevel::Info,
+                level: if stack_surcharge.is_some() {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Info
+                },
                 message: format!(
-                    "[{}] Sayfa {} tamamlandı ({:.1}s).",
+                    "[{}] Sayfa {} tamamlandı ({:.1}s{}).",
                     chapter.name,
                     idx + 1,
-                    elapsed
+                    elapsed,
+                    cost_note
                 ),
             },
         );
